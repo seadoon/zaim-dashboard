@@ -372,6 +372,13 @@ def create_crawler(zaim_id: str, zaim_password: str, driver_path: str, headless:
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
+    options.add_argument("--window-size=1280,900")
+    options.add_argument("--lang=ja-JP")
+    options.add_argument(
+        "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
     if headless:
         options.add_argument("--headless=new")
 
@@ -416,28 +423,70 @@ def create_crawler(zaim_id: str, zaim_password: str, driver_path: str, headless:
         email_field.clear()
         email_field.send_keys(zaim_id)
 
-        # パスワードフィールド
-        password_field = None
-        for by, selector in [
-            (By.ID, "password"),
-            (By.NAME, "password"),
-            (By.CSS_SELECTOR, "input[type='password']"),
-        ]:
+        def find_password_field():
+            for by, selector in [
+                (By.ID, "password"),
+                (By.NAME, "password"),
+                (By.CSS_SELECTOR, "input[type='password']"),
+            ]:
+                try:
+                    field = driver.find_element(by, selector)
+                    if field.is_displayed():
+                        log.info("パスワードフィールド発見: %s=%s", by, selector)
+                        return field
+                except Exception:
+                    continue
+            return None
+
+        def click_submit():
+            for by, selector in [
+                (By.CSS_SELECTOR, "button[type='submit']"),
+                (By.CSS_SELECTOR, "input[type='submit']"),
+                (By.XPATH, "//button[contains(.,'ログイン') or contains(.,'次へ') or contains(.,'続ける')]"),
+            ]:
+                try:
+                    btn = driver.find_element(by, selector)
+                    if btn.is_displayed() and btn.is_enabled():
+                        btn.click()
+                        log.info("送信ボタン押下: %s=%s", by, selector)
+                        return True
+                except Exception:
+                    continue
+            return False
+
+        # パスワードフィールド（2段階ログインの場合はメール送信後に現れる）
+        password_field = find_password_field()
+        if password_field is None:
+            log.info("パスワード欄が無いため2段階ログインとしてメールを送信")
+            if not click_submit():
+                email_field.send_keys(Keys.ENTER)
             try:
-                password_field = driver.find_element(by, selector)
-                log.info("パスワードフィールド発見: %s=%s", by, selector)
-                break
+                WebDriverWait(driver, 20).until(lambda d: find_password_field() is not None)
             except Exception:
-                continue
+                pass
+            password_field = find_password_field()
 
         if password_field is None:
             driver.save_screenshot("/tmp/zaim-login-debug.png")
+            log.error("現在URL: %s", driver.current_url)
+            log.error("ページソース (先頭2000文字):\n%s", driver.page_source[:2000])
             raise RuntimeError("Zaim ログインページのパスワードフィールドが見つかりません")
 
-        password_field.send_keys(zaim_password, Keys.ENTER)
+        password_field.clear()
+        password_field.send_keys(zaim_password)
+        if not click_submit():
+            password_field.send_keys(Keys.ENTER)
 
         # ログイン後に zaim.net に戻るまで待機（id.kufu.jp → zaim.net のリダイレクト完了）
-        wait.until(lambda d: "zaim.net" in d.current_url and "id." not in d.current_url)
+        try:
+            WebDriverWait(driver, 60).until(
+                lambda d: "zaim.net" in d.current_url and "id." not in d.current_url
+            )
+        except Exception:
+            driver.save_screenshot("/tmp/zaim-login-debug.png")
+            log.error("ログイン後リダイレクト待ちタイムアウト。現在URL: %s", driver.current_url)
+            log.error("ページソース (先頭3000文字):\n%s", driver.page_source[:3000])
+            raise
         log.info("ログイン完了 (URL: %s)", driver.current_url)
 
     except Exception:
@@ -472,7 +521,12 @@ def main() -> None:
     log.info(f"ChromeDriver: {driver_path}")
 
     log.info("Zaim クローラーを初期化中...")
-    crawler = create_crawler(zaim_id, zaim_password, driver_path, headless=True)
+    try:
+        crawler = create_crawler(zaim_id, zaim_password, driver_path, headless=True)
+    except Exception as exc:
+        log.warning("ログイン1回目失敗 (%s)。15秒待って再試行します", exc)
+        time.sleep(15)
+        crawler = create_crawler(zaim_id, zaim_password, driver_path, headless=True)
 
     conn = sqlite3.connect(db_path)
     init_db(conn)
